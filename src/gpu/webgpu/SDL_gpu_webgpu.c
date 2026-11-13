@@ -19,6 +19,10 @@
 #include "../SDL_sysgpu.h"
 #include "webgpu.h"
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
+
 #define WINDOW_PROPERTY_DATA                           "SDL.internal.gpu.webgpu.data"
 #define FORCIBLY_DESTROY_QUEUED_DESTROY_AFTER_N_FAILED 10000
 #define DEFAULT_BINDGROUP_EXPIRY                       10000
@@ -49,6 +53,23 @@
  * Duration is fully arbitrary.
  */
 #define WEBGPU_INTERNAL_Spin() SDL_DelayNS(5000)
+
+/**
+ * Can this thread wait for WebGPU work to finish?
+ *
+ * On Emscripten, WebGPU reports completed work only after control returns to the browser.
+ * WEBGPU_INTERNAL_Spin yields to the browser only when SDL_DelayNS can sleep through Asyncify or JSPI.
+ * Without either, a wait would spin forever, so waits poll once and fail instead.
+ */
+static bool WEBGPU_INTERNAL_CanBlock(void)
+{
+#ifdef __EMSCRIPTEN__
+    // This matches the condition under which SDL_DelayNS calls emscripten_sleep.
+    return emscripten_has_asyncify() && SDL_GetHintBoolean(SDL_HINT_EMSCRIPTEN_ASYNCIFY, true);
+#else
+    return true;
+#endif
+}
 
 // WebGPU is bad and stinky
 #define ALIGN_VALUE(value, alignment) (value % alignment != 0 ? value + (alignment - (value % alignment)) : value)
@@ -714,6 +735,8 @@ typedef struct WebGPURenderer
     bool debugMode;
     bool destroyingSelf;
     bool preferLowPower;
+    // The instance, adapter and device came from SDL_PROP_GPU_DEVICE_CREATE_WEBGPU_*_POINTER.
+    bool externalDevice;
 } WebGPURenderer;
 
 // TODO: Ooooh, I hate the windowing stuff in this backend.
@@ -982,10 +1005,15 @@ typedef struct WebGPUSampler
     Uint64 identifier;
 } WebGPUSampler;
 
+/**
+ * A submission's fence. It signals once the submission's queue work and its download buffer maps have all completed.
+ * Every one of those completions runs a callback that decrements pendingCallbacks.
+ * The submitted command buffer holds one reference, and SDL_SubmitGPUCommandBufferAndAcquireFence hands out another.
+ */
 typedef struct WebGPUFence
 {
-    WGPUFutureWaitInfo future;
-    SDL_AtomicInt status;
+    SDL_AtomicInt pendingCallbacks;
+    SDL_AtomicInt referenceCount;
 } WebGPUFence;
 
 typedef struct WebGPUQueuedResourceBindSampler
@@ -1248,9 +1276,15 @@ typedef struct WebGPUCommandBuffer
 static void
 WEBGPU_INTERNAL_FenceCallback(WGPUQueueWorkDoneStatus status, WGPUStringView message, void *fence, void *unused)
 {
-    if (fence != NULL) {
-        SDL_SetAtomicInt(&((WebGPUFence *)fence)->status, 1);
-    }
+    (void)SDL_AtomicDecRef(&((WebGPUFence *)fence)->pendingCallbacks);
+}
+
+// A download map counts toward its submission's fence whether it succeeded or not.
+// A failed map leaves the buffer unmapped, and WEBGPU_MapTransferBuffer maps it again.
+static void
+WEBGPU_INTERNAL_FenceMapCallback(WGPUMapAsyncStatus status, WGPUStringView message, void *fence, void *unused)
+{
+    (void)SDL_AtomicDecRef(&((WebGPUFence *)fence)->pendingCallbacks);
 }
 
 static void
@@ -1850,46 +1884,45 @@ static void WEBGPU_INTERNAL_FreeCommandBuffer(WebGPUCommandBuffer *cmdBuf)
     SDL_free(cmdBuf);
 }
 
-// Create a new fence which will be called by wgpuQueueOnSubmittedWorkDone
+// Create a new fence which will be signalled by wgpuQueueOnSubmittedWorkDone.
+// Submit adds one pending callback to it for each download buffer it maps.
 static WebGPUFence *WEBGPU_INTERNAL_CreateFence(WGPUQueue queue)
 {
     WebGPUFence *fence = SDL_calloc(1, sizeof(*fence));
-    SDL_SetAtomicInt(&fence->status, 0);
+    SDL_SetAtomicInt(&fence->pendingCallbacks, 1);
+    SDL_SetAtomicInt(&fence->referenceCount, 1);
 
-    fence->future.future = wgpuQueueOnSubmittedWorkDone(queue, (WGPUQueueWorkDoneCallbackInfo){
-                                                                   .callback = WEBGPU_INTERNAL_FenceCallback,
-                                                                   .mode = WGPUCallbackMode_WaitAnyOnly,
-                                                                   .nextInChain = NULL,
-                                                                   .userdata1 = fence,
-                                                                   .userdata2 = NULL,
-                                                               });
+    wgpuQueueOnSubmittedWorkDone(queue, (WGPUQueueWorkDoneCallbackInfo){
+                                            .callback = WEBGPU_INTERNAL_FenceCallback,
+                                            .mode = WGPUCallbackMode_AllowProcessEvents,
+                                            .nextInChain = NULL,
+                                            .userdata1 = fence,
+                                            .userdata2 = NULL,
+                                        });
 
     return fence;
 }
 
-static WebGPUFence *WEBGPU_INTERNAL_CreateFenceFromFuture(WGPUFuture future)
+static void WEBGPU_INTERNAL_ReleaseFenceReference(WebGPUFence *fence)
 {
-    WebGPUFence *fence = SDL_calloc(1, sizeof(*fence));
-    SDL_SetAtomicInt(&fence->status, 0);
+    if (fence == NULL || !SDL_AtomicDecRef(&fence->referenceCount)) {
+        return;
+    }
 
-    fence->future.future = future;
-
-    return fence;
+    // A fence with outstanding callbacks is dropped only when a device that cannot block is destroyed.
+    // WebGPU can still run those callbacks later, and they write to the fence, so it is leaked instead of freed.
+    if (SDL_GetAtomicInt(&fence->pendingCallbacks) == 0) {
+        SDL_free(fence);
+    }
 }
 
 static bool WEBGPU_INTERNAL_QueryFence(WebGPURenderer *renderer, WebGPUFence *fence)
 {
     if (fence != NULL) {
-        if ((bool)SDL_GetAtomicInt(&fence->status)) {
-            return true;
-        }
-        // Despite its name, WaitAny isn't actually blocking unless the TimedWaitAny instance feature is enabled,
-        // and you give a value to the timeoutNS argument.
-        wgpuInstanceWaitAny(renderer->instance, 1, &fence->future, 0);
+        // Fence callbacks use WGPUCallbackMode_AllowProcessEvents, so this runs the ones whose work has completed.
+        wgpuInstanceProcessEvents(renderer->instance);
 
-        SDL_SetAtomicInt(&fence->status, fence->future.completed);
-
-        return (bool)SDL_GetAtomicInt(&fence->status);
+        return SDL_GetAtomicInt(&fence->pendingCallbacks) == 0;
     } else {
         return true;
     }
@@ -1902,23 +1935,28 @@ static bool WEBGPU_QueryFence(SDL_GPURenderer *device, SDL_GPUFence *fence)
 
 static bool WEBGPU_INTERNAL_WaitForFences(WebGPURenderer *renderer, bool waitAll, WebGPUFence *const *fences, Uint32 num_fences)
 {
-    Uint32 triggeredFenceCount = 0;
     Uint32 triggeredFenceThreshold = waitAll ? num_fences : 1;
 
-    while (triggeredFenceCount < triggeredFenceThreshold) {
-        triggeredFenceCount = 0;
+    for (;;) {
+        Uint32 triggeredFenceCount = 0;
 
         for (int i = 0; i < num_fences; i++) {
             if (WEBGPU_INTERNAL_QueryFence(renderer, fences[i])) {
                 triggeredFenceCount++;
             }
-
-            // Spin to appease Emscripten.
-            WEBGPU_INTERNAL_Spin();
         }
-    }
 
-    return true;
+        if (triggeredFenceCount >= triggeredFenceThreshold) {
+            return true;
+        }
+
+        if (!WEBGPU_INTERNAL_CanBlock()) {
+            return SDL_SetError("WebGPU fences have not signalled, and this build cannot wait for them without Asyncify or JSPI. Poll SDL_QueryGPUFence instead.");
+        }
+
+        // Spin to appease Emscripten.
+        WEBGPU_INTERNAL_Spin();
+    }
 }
 
 static bool WEBGPU_WaitForFences(SDL_GPURenderer *device, bool waitAll, SDL_GPUFence *const *fences, Uint32 num_fences)
@@ -1931,6 +1969,7 @@ static bool WEBGPU_Wait(SDL_GPURenderer *driverData)
     WebGPURenderer *renderer = (WebGPURenderer *)driverData;
     // We'll wait until all the submitted command buffer fences have been called.
     WebGPUFence **fences = NULL;
+    bool result = true;
 
     Uint32 fenceCapacity = 0;
     Uint32 fenceCount = 0;
@@ -1940,15 +1979,15 @@ static bool WEBGPU_Wait(SDL_GPURenderer *driverData)
     }
 
     if (fenceCount > 0) {
-        WEBGPU_INTERNAL_WaitForFences(renderer, true, fences, fenceCount);
+        // This fails only when the build cannot block and some submission is still running.
+        result = WEBGPU_INTERNAL_WaitForFences(renderer, true, fences, fenceCount);
     }
 
     if (fences) {
         SDL_free(fences);
     }
 
-    // I can't really think of a scenario in which this'd fail?
-    return true;
+    return result;
 }
 
 static void WEBGPU_INTERNAL_GenerateBindGroupLayoutsForCurrentGraphicsBinds(WebGPUCommandBuffer *cmdBuf)
@@ -2411,7 +2450,26 @@ static void WEBGPU_INTERNAL_ReleaseSampler(WebGPURenderer *renderer, WebGPUSampl
 static void WEBGPU_INTERNAL_ReleaseBuffer(WebGPURenderer *renderer, WebGPUBuffer *buffer);
 static void WEBGPU_INTERNAL_ReleaseBufferContainer(WebGPURenderer *renderer, WebGPUBufferContainer *container);
 
-static void WEBGPU_INTERNAL_HandlePendingDestroys(WebGPURenderer *renderer)
+// Drop the references a submitted command buffer holds, then free it.
+static void WEBGPU_INTERNAL_ReleaseSubmittedCommandBuffer(WebGPUSubmittedCommandBuffer *submittedCommandBuffer)
+{
+    for (int j = 0; j < submittedCommandBuffer->usedBufferCount; j++) {
+        (void)SDL_AtomicDecRef(&submittedCommandBuffer->usedBuffers[j]->referenceCount);
+    }
+
+    for (int j = 0; j < submittedCommandBuffer->usedTextureCount; j++) {
+        (void)SDL_AtomicDecRef(&submittedCommandBuffer->usedTextures[j]->referenceCount);
+    }
+
+    SDL_free(submittedCommandBuffer->usedTextures);
+    SDL_free(submittedCommandBuffer->usedBuffers);
+    WEBGPU_INTERNAL_ReleaseFenceReference(submittedCommandBuffer->fence);
+    SDL_free(submittedCommandBuffer);
+}
+
+// When force is true, every queued resource is released, even if it is still referenced or its fence has not signalled.
+// Only device destruction passes true, after it has released every submitted command buffer.
+static void WEBGPU_INTERNAL_HandlePendingDestroys(WebGPURenderer *renderer, bool force)
 {
     WebGPUQueuedDestroy **newQueuedDestroys = NULL;
     Uint32 newQueuedDestroysCapacity = 0;
@@ -2427,7 +2485,7 @@ static void WEBGPU_INTERNAL_HandlePendingDestroys(WebGPURenderer *renderer)
             WebGPUQueuedDestroy *current = renderer->queuedDestroys[i];
 
             int currentRefCount = 0;
-            bool forciblyDestroy = false;
+            bool forciblyDestroy = force;
             bool wasReleased = false;
 
             if (current == NULL) {
@@ -2490,25 +2548,15 @@ static void WEBGPU_INTERNAL_HandlePendingDestroys(WebGPURenderer *renderer)
                 }
                 break;
             case WEBGPU_QUEUED_DESTROY_FENCE:
-                WEBGPU_INTERNAL_WaitForFences(renderer, true, &current->resource.fence, 1);
-
-                SDL_free(current->resource.fence);
-                wasReleased = true;
+                // An unsignalled fence stays queued, so this never waits.
+                if (forciblyDestroy || WEBGPU_INTERNAL_QueryFence(renderer, current->resource.fence)) {
+                    WEBGPU_INTERNAL_ReleaseFenceReference(current->resource.fence);
+                    wasReleased = true;
+                }
 
                 break;
             case WEBGPU_QUEUED_DESTROY_SUBMITTED_COMMAND_BUFFER:
-                for (int j = 0; j < current->resource.submittedCommandBuffer->usedBufferCount; j++) {
-                    (void)SDL_AtomicDecRef(&current->resource.submittedCommandBuffer->usedBuffers[j]->referenceCount);
-                }
-
-                for (int j = 0; j < current->resource.submittedCommandBuffer->usedTextureCount; j++) {
-                    (void)SDL_AtomicDecRef(&current->resource.submittedCommandBuffer->usedTextures[j]->referenceCount);
-                }
-
-                SDL_free(current->resource.submittedCommandBuffer->usedTextures);
-                SDL_free(current->resource.submittedCommandBuffer->usedBuffers);
-                SDL_free(current->resource.submittedCommandBuffer->fence);
-                SDL_free(current->resource.submittedCommandBuffer);
+                WEBGPU_INTERNAL_ReleaseSubmittedCommandBuffer(current->resource.submittedCommandBuffer);
 
                 wasReleased = true;
                 break;
@@ -3264,7 +3312,7 @@ static bool WEBGPU_AcquireSwapchainTexture(SDL_GPUCommandBuffer *commandBuffer, 
     // We have to handle pending destroys here since it's also the function
     // responsible for querying submitted command buffers.
     // I should really remake the "fence" system. It sucks so much.
-    WEBGPU_INTERNAL_HandlePendingDestroys(cmdBuf->renderer);
+    WEBGPU_INTERNAL_HandlePendingDestroys(cmdBuf->renderer, false);
 
     if (!windowData) {
         SDL_SetError("WindowData is NULL! Did you call SDL_ClaimWindowForGPUDevice?");
@@ -4327,22 +4375,39 @@ static bool WEBGPU_INTERNAL_MapBuffer(WebGPURenderer *renderer, WebGPUBufferCont
         return false;
     }
 
-    WebGPUFence *bufferMapFence =
-        WEBGPU_INTERNAL_CreateFenceFromFuture(wgpuBufferMapAsync(buffer->activeBuffer->buffer,
-                                                                 mapMode, 0,
-                                                                 buffer->activeBuffer->size,
-                                                                 (WGPUBufferMapCallbackInfo){
-                                                                     .callback = WEBGPU_INTERNAL_MapBufferCallback,
-                                                                     .mode = WGPUCallbackMode_WaitAnyOnly,
-                                                                     .nextInChain = NULL,
-                                                                     .userdata1 = NULL,
-                                                                     .userdata2 = NULL,
-                                                                 }));
+    WGPUBuffer wgpuBuffer = buffer->activeBuffer->buffer;
 
-    WEBGPU_WaitForFences((SDL_GPURenderer *)renderer, true, (SDL_GPUFence **)&bufferMapFence, 1);
+    // Submit already maps every download buffer its command buffer wrote, so those are usually mapped or pending here.
+    // This maps the rest: upload buffers too large to pseudo-map, and download buffers that no submission wrote.
+    if (wgpuBufferGetMapState(wgpuBuffer) == WGPUBufferMapState_Unmapped) {
+        wgpuBufferMapAsync(wgpuBuffer, mapMode, 0, buffer->activeBuffer->size,
+                           (WGPUBufferMapCallbackInfo){
+                               .callback = WEBGPU_INTERNAL_MapBufferCallback,
+                               .mode = WGPUCallbackMode_AllowProcessEvents,
+                               .nextInChain = NULL,
+                               .userdata1 = NULL,
+                               .userdata2 = NULL,
+                           });
+    }
 
-    SDL_free(bufferMapFence);
-    return true;
+    for (;;) {
+        wgpuInstanceProcessEvents(renderer->instance);
+
+        switch (wgpuBufferGetMapState(wgpuBuffer)) {
+        case WGPUBufferMapState_Mapped:
+            return true;
+        case WGPUBufferMapState_Pending:
+            break;
+        default:
+            return SDL_SetError("Failed to map WebGPU buffer!");
+        }
+
+        if (!WEBGPU_INTERNAL_CanBlock()) {
+            return SDL_SetError("WebGPU buffer is not mapped yet, and this build cannot wait for it without Asyncify or JSPI. Map a download buffer after its submission's fence has signalled.");
+        }
+
+        WEBGPU_INTERNAL_Spin();
+    }
 }
 
 static void *WEBGPU_INTERNAL_MapBufferRange(WebGPURenderer *renderer, WebGPUBufferContainer *buffer, size_t offset, size_t size)
@@ -4351,7 +4416,6 @@ static void *WEBGPU_INTERNAL_MapBufferRange(WebGPURenderer *renderer, WebGPUBuff
     size_t bindSize = (size == -1) ? buffer->activeBuffer->size : size;
 
     if (!WEBGPU_INTERNAL_MapBuffer(renderer, buffer)) {
-        SDL_SetError("Failed to map buffer!");
         return NULL;
     }
 
@@ -4384,10 +4448,14 @@ static void *WEBGPU_MapTransferBuffer(SDL_GPURenderer *device, SDL_GPUTransferBu
 
         return ((WebGPUBufferContainer *)transferBuffer)->pseudoMappedRange;
     } else {
-        // Mapped on GPU.
-        ((WebGPUBufferContainer *)transferBuffer)->mapState = MAP_STATE_MAPPED_GPU;
+        void *range = WEBGPU_INTERNAL_MapBufferRange((WebGPURenderer *)device, (WebGPUBufferContainer *)transferBuffer, 0, -1);
 
-        return WEBGPU_INTERNAL_MapBufferRange((WebGPURenderer *)device, (WebGPUBufferContainer *)transferBuffer, 0, -1);
+        // Mapped on GPU.
+        if (range != NULL) {
+            ((WebGPUBufferContainer *)transferBuffer)->mapState = MAP_STATE_MAPPED_GPU;
+        }
+
+        return range;
     }
 }
 
@@ -4819,6 +4887,12 @@ static void WEBGPU_SetScissor(SDL_GPUCommandBuffer *commandBuffer, const SDL_Rec
 static bool WEBGPU_WaitAndAcquireSwapchainTexture(SDL_GPUCommandBuffer *command_buffer, SDL_Window *window, SDL_GPUTexture **swapchain_texture, Uint32 *swapchain_texture_width, Uint32 *swapchain_texture_height)
 {
     bool result = WEBGPU_AcquireSwapchainTexture(command_buffer, window, swapchain_texture, swapchain_texture_width, swapchain_texture_height);
+
+    // Without a way to yield to the browser, frames in flight cannot finish here.
+    // The caller gets a NULL texture, as SDL_AcquireGPUSwapchainTexture gives it, and skips the frame.
+    if (!WEBGPU_INTERNAL_CanBlock()) {
+        return result;
+    }
 
     while (*swapchain_texture == NULL) {
         WEBGPU_INTERNAL_Spin();
@@ -5257,7 +5331,31 @@ static void WEBGPU_INTERNAL_UploadQueuedUniformData(WebGPUCommandBuffer *cmdBuf)
     }
 }
 
-static bool WEBGPU_Submit(SDL_GPUCommandBuffer *commandBuffer)
+// Map every download buffer this submission wrote, so that a caller polling the fence finds the data mapped.
+// Each map adds a pending callback to the fence, which signals only after all of them have run.
+static void WEBGPU_INTERNAL_MapDownloadBuffers(WebGPUSubmittedCommandBuffer *submitted)
+{
+    for (int i = 0; i < submitted->usedBufferCount; i++) {
+        WebGPUBuffer *buffer = submitted->usedBuffers[i];
+
+        if (buffer->type != WEBGPU_BUFFER_TYPE_TRANSFER_DOWNLOAD || wgpuBufferGetMapState(buffer->buffer) != WGPUBufferMapState_Unmapped) {
+            continue;
+        }
+
+        SDL_AtomicIncRef(&submitted->fence->pendingCallbacks);
+        wgpuBufferMapAsync(buffer->buffer, WGPUMapMode_Read, 0, buffer->size,
+                           (WGPUBufferMapCallbackInfo){
+                               .callback = WEBGPU_INTERNAL_FenceMapCallback,
+                               .mode = WGPUCallbackMode_AllowProcessEvents,
+                               .nextInChain = NULL,
+                               .userdata1 = submitted->fence,
+                               .userdata2 = NULL,
+                           });
+    }
+}
+
+// When acquiredFence is not NULL, it receives the submission's fence with a reference for the caller.
+static bool WEBGPU_INTERNAL_Submit(SDL_GPUCommandBuffer *commandBuffer, WebGPUFence **acquiredFence)
 {
     WebGPUCommandBuffer *wrapper = (WebGPUCommandBuffer *)commandBuffer;
     WebGPUSubmittedCommandBuffer *submitted = NULL;
@@ -5285,6 +5383,13 @@ static bool WEBGPU_Submit(SDL_GPUCommandBuffer *commandBuffer)
 
     submitted = SDL_calloc(1, sizeof(*submitted));
     *submitted = wrapper->submitted;
+
+    WEBGPU_INTERNAL_MapDownloadBuffers(submitted);
+
+    if (acquiredFence != NULL) {
+        SDL_AtomicIncRef(&submitted->fence->referenceCount);
+        *acquiredFence = submitted->fence;
+    }
 
     WEBGPU_INTERNAL_InsertElementIntoArray(wrapper->renderer->submittedCommandBuffers, wrapper->renderer->submittedCommandBufferCapacity,
                                            wrapper->renderer->submittedCommandBufferCount, WebGPUSubmittedCommandBuffer *, submitted);
@@ -5314,19 +5419,31 @@ static bool WEBGPU_Submit(SDL_GPUCommandBuffer *commandBuffer)
     return true;
 }
 
+static bool WEBGPU_Submit(SDL_GPUCommandBuffer *commandBuffer)
+{
+    return WEBGPU_INTERNAL_Submit(commandBuffer, NULL);
+}
+
 static SDL_GPUFence *WEBGPU_SubmitAndAcquireFence(SDL_GPUCommandBuffer *commandBuffer)
 {
-    WEBGPU_Submit(commandBuffer);
+    WebGPUFence *fence = NULL;
 
-    // FIXME: i can't be bothered making this work right now i have the immune system of a dying housefly
-    return NULL;
+    if (!WEBGPU_INTERNAL_Submit(commandBuffer, &fence)) {
+        return NULL;
+    }
+
+    return (SDL_GPUFence *)fence;
 }
 
 static void WEBGPU_DestroyDevice(SDL_GPUDevice *device)
 
 {
     WebGPURenderer *renderer = (WebGPURenderer *)device->driverData;
-    WEBGPU_Wait(device->driverData);
+    bool canBlock = WEBGPU_INTERNAL_CanBlock();
+
+    if (canBlock) {
+        WEBGPU_Wait(device->driverData);
+    }
 
     renderer->destroyingSelf = true;
 
@@ -5335,9 +5452,20 @@ static void WEBGPU_DestroyDevice(SDL_GPUDevice *device)
     WEBGPU_INTERNAL_ReleaseUniformResources(renderer);
     WEBGPU_INTERNAL_ReleaseBlitResources(renderer);
 
-    while (renderer->queuedDestroyCount > 0 || renderer->submittedCommandBufferCount > 0) {
-        WEBGPU_INTERNAL_HandlePendingDestroys(renderer);
-        WEBGPU_INTERNAL_Spin();
+    if (canBlock) {
+        while (renderer->queuedDestroyCount > 0 || renderer->submittedCommandBufferCount > 0) {
+            WEBGPU_INTERNAL_HandlePendingDestroys(renderer, false);
+            WEBGPU_INTERNAL_Spin();
+        }
+    } else {
+        // Submissions still running cannot finish while this thread holds the browser.
+        // Release every submission first, so that no resource it references is freed before it drops that reference.
+        for (int i = 0; i < renderer->submittedCommandBufferCount; i++) {
+            WEBGPU_INTERNAL_ReleaseSubmittedCommandBuffer(renderer->submittedCommandBuffers[i]);
+        }
+        renderer->submittedCommandBufferCount = 0;
+
+        WEBGPU_INTERNAL_HandlePendingDestroys(renderer, true);
     }
 
     SDL_DestroyHashTable(renderer->bindGroupHashTable);
@@ -5348,6 +5476,10 @@ static void WEBGPU_DestroyDevice(SDL_GPUDevice *device)
     wgpuQueueRelease(renderer->queue);
     // FIXME: Releasing the device leaks a bunch of memory each time!!! There's 100% some resource I'm not freeing.
     // wgpuDeviceRelease(renderer->device);
+    if (renderer->externalDevice) {
+        // This drops only the reference WEBGPU_CreateDevice took. The caller still owns the device.
+        wgpuDeviceRelease(renderer->device);
+    }
     wgpuAdapterRelease(renderer->adapter);
     wgpuInstanceRelease(renderer->instance);
 
@@ -5384,7 +5516,7 @@ static void WEBGPU_DownloadFromTexture(SDL_GPUCommandBuffer *commandBuffer, cons
     sourceInfo.aspect = WGPUTextureAspect_All;
     sourceInfo.texture = ((WebGPUTextureContainer *)source->texture)->activeTexture->texture;
     sourceInfo.mipLevel = source->mip_level;
-    sourceInfo.origin = (WGPUOrigin3D){ .x = source->x, .y = source->y, .z = source->z };
+    sourceInfo.origin = (WGPUOrigin3D){ .x = source->x, .y = source->y, .z = source->z + source->layer };
 
     // FIXME: This is still padded data.
     // We need to unpad this via a staging buffer.
@@ -5401,8 +5533,11 @@ static void WEBGPU_DownloadFromTexture(SDL_GPUCommandBuffer *commandBuffer, cons
     wgpuCommandEncoderCopyTextureToBuffer(((WebGPUCommandBuffer *)commandBuffer)->encoder, &sourceInfo, &destinationInfo, &(WGPUExtent3D){
                                                                                                                               ALIGN_VALUE(source->w, blockWidth),
                                                                                                                               ALIGN_VALUE(source->h, blockHeight),
-                                                                                                                              source->layer,
+                                                                                                                              source->d,
                                                                                                                           });
+
+    // Submit maps the destination once it finds the buffer among the command buffer's used buffers.
+    WEBGPU_INTERNAL_TrackBuffer((WebGPUCommandBuffer *)commandBuffer, ((WebGPUBufferContainer *)destination->transfer_buffer)->activeBuffer);
 }
 
 static void WEBGPU_Blit(SDL_GPUCommandBuffer *commandBuffer, const SDL_GPUBlitInfo *info)
@@ -5548,6 +5683,9 @@ static void WEBGPU_DownloadFromBuffer(SDL_GPUCommandBuffer *commandBuffer, const
     WEBGPU_INTERNAL_CopyBufferToBuffer(cmdBuf->encoder, (WebGPUBufferContainer *)source->buffer, source->offset,
                                        (WebGPUBufferContainer *)destination->transfer_buffer, destination->offset,
                                        ALIGN_VALUE(source->size, 4));
+
+    // Submit maps the destination once it finds the buffer among the command buffer's used buffers.
+    WEBGPU_INTERNAL_TrackBuffer(cmdBuf, ((WebGPUBufferContainer *)destination->transfer_buffer)->activeBuffer);
 }
 
 static bool WEBGPU_SetAllowedFramesInFlight(SDL_GPURenderer *driverData, Uint32 allowedFramesInFlight)
@@ -5887,11 +6025,69 @@ static XrResult WEBGPU_CreateXRSession(
     return XR_ERROR_FUNCTION_UNSUPPORTED;
 }
 
+/**
+ * Check the SDL_PROP_GPU_DEVICE_CREATE_WEBGPU_*_POINTER properties.
+ * external is set to true when the caller passed all three objects.
+ * Fails when the caller passed only some of them, or none on a build that cannot wait for an adapter or device request.
+ */
+static bool WEBGPU_INTERNAL_CheckExternalDeviceProperties(SDL_PropertiesID props, bool *external)
+{
+    int count = (SDL_GetPointerProperty(props, SDL_PROP_GPU_DEVICE_CREATE_WEBGPU_INSTANCE_POINTER, NULL) != NULL) +
+                (SDL_GetPointerProperty(props, SDL_PROP_GPU_DEVICE_CREATE_WEBGPU_ADAPTER_POINTER, NULL) != NULL) +
+                (SDL_GetPointerProperty(props, SDL_PROP_GPU_DEVICE_CREATE_WEBGPU_DEVICE_POINTER, NULL) != NULL);
+
+    *external = (count == 3);
+
+    if (count != 0 && count != 3) {
+        return SDL_SetError("WebGPU: set all of SDL_PROP_GPU_DEVICE_CREATE_WEBGPU_INSTANCE_POINTER, SDL_PROP_GPU_DEVICE_CREATE_WEBGPU_ADAPTER_POINTER "
+                            "and SDL_PROP_GPU_DEVICE_CREATE_WEBGPU_DEVICE_POINTER, or none of them.");
+    }
+
+    if (count == 0 && !WEBGPU_INTERNAL_CanBlock()) {
+        return SDL_SetError("WebGPU: without Asyncify or JSPI, SDL cannot request a WebGPU device. Request one yourself and pass it in "
+                            "SDL_PROP_GPU_DEVICE_CREATE_WEBGPU_INSTANCE_POINTER, SDL_PROP_GPU_DEVICE_CREATE_WEBGPU_ADAPTER_POINTER "
+                            "and SDL_PROP_GPU_DEVICE_CREATE_WEBGPU_DEVICE_POINTER.");
+    }
+
+    return true;
+}
+
+// Record the external device's features, and fail if it lacks a required one.
+static bool WEBGPU_INTERNAL_ReadExternalDeviceFeatures(WebGPURenderer *renderer)
+{
+    WGPUSupportedFeatures supportedFeatures = { 0 };
+    bool result = true;
+
+    wgpuDeviceGetFeatures(renderer->device, &supportedFeatures);
+
+    for (size_t i = 0; i < supportedFeatures.featureCount; i++) {
+        // webgpuFeatureEnabled has WEBGPU_FEATURE_AT_END_OF_ENUM entries, so a feature at or past that value has no slot.
+        if (supportedFeatures.features[i] < WEBGPU_FEATURE_AT_END_OF_ENUM) {
+            renderer->webgpuFeatureEnabled[supportedFeatures.features[i]] = true;
+        }
+    }
+
+    for (int i = 0; i < SDL_arraysize(WEBGPU_INTERNAL_RequiredFeatures); i++) {
+        if (!WEBGPU_INTERNAL_IsFeatureEnabled(renderer, WEBGPU_INTERNAL_RequiredFeatures[i])) {
+            result = SDL_SetError("WebGPU device does not have required feature \"%s\"!", WEBGPU_FeatureNameToString(WEBGPU_INTERNAL_RequiredFeatures[i]));
+            break;
+        }
+    }
+
+    wgpuSupportedFeaturesFreeMembers(supportedFeatures);
+    return result;
+}
+
 static bool WEBGPU_PrepareDriver(SDL_VideoDevice *this, SDL_PropertiesID props)
 {
-    // TODO: This.
-    // There used to be code here, but it hadn't been updated in a while.
-    // (Quite frankly, I just got annoyed that it clogged the console with debug device creation information since it uses the same functions)
+    bool external;
+
+    // SDL_CreateGPUDeviceWithProperties replaces this error with its own when no driver is usable, so log it too.
+    if (!WEBGPU_INTERNAL_CheckExternalDeviceProperties(props, &external)) {
+        SDL_LogError(SDL_LOG_CATEGORY_GPU, "%s", SDL_GetError());
+        return false;
+    }
+
     return true;
 }
 
@@ -5911,6 +6107,11 @@ static SDL_GPUDevice *WEBGPU_CreateDevice(bool debugMode, bool preferLowPower, S
 
     bool getAdapterSucceeded = false;
     bool getDeviceSucceeded = false;
+    bool externalDevice = false;
+
+    if (!WEBGPU_INTERNAL_CheckExternalDeviceProperties(props, &externalDevice)) {
+        return NULL;
+    }
 
     renderer = (WebGPURenderer *)SDL_calloc(1, sizeof(*renderer));
 
@@ -5934,35 +6135,56 @@ static SDL_GPUDevice *WEBGPU_CreateDevice(bool debugMode, bool preferLowPower, S
         SDL_Log("Failed to copy properties! Oh no!\n%s", SDL_GetError());
     }
 
+    if (externalDevice) {
+        // The caller requested these, so nothing here waits on a WebGPU future.
+        renderer->instance = SDL_GetPointerProperty(props, SDL_PROP_GPU_DEVICE_CREATE_WEBGPU_INSTANCE_POINTER, NULL);
+        renderer->adapter = SDL_GetPointerProperty(props, SDL_PROP_GPU_DEVICE_CREATE_WEBGPU_ADAPTER_POINTER, NULL);
+        renderer->device = SDL_GetPointerProperty(props, SDL_PROP_GPU_DEVICE_CREATE_WEBGPU_DEVICE_POINTER, NULL);
+        renderer->externalDevice = true;
+
+        wgpuInstanceAddRef(renderer->instance);
+        wgpuAdapterAddRef(renderer->adapter);
+        wgpuDeviceAddRef(renderer->device);
+
+        if (!WEBGPU_INTERNAL_ReadExternalDeviceFeatures(renderer)) {
+            wgpuDeviceRelease(renderer->device);
+            wgpuAdapterRelease(renderer->adapter);
+            wgpuInstanceRelease(renderer->instance);
+
+            SDL_free(renderer);
+            return NULL;
+        }
+    } else {
 // I do not like MSVC.
 #ifdef _MSC_VER
-    renderer->instance = wgpuCreateInstance(&(WGPUInstanceDescriptor)WGPU_INSTANCE_DESCRIPTOR_INIT);
+        renderer->instance = wgpuCreateInstance(&(WGPUInstanceDescriptor)WGPU_INSTANCE_DESCRIPTOR_INIT);
 #else
-    renderer->instance = wgpuCreateInstance(&WGPU_INSTANCE_DESCRIPTOR_INIT);
+        renderer->instance = wgpuCreateInstance(&WGPU_INSTANCE_DESCRIPTOR_INIT);
 #endif
 
-    if (!renderer->instance) {
-        SDL_free(renderer);
-        return NULL;
-    }
+        if (!renderer->instance) {
+            SDL_free(renderer);
+            return NULL;
+        }
 
-    WEBGPU_INTERNAL_RequestAdapter(renderer, &getAdapterSucceeded);
+        WEBGPU_INTERNAL_RequestAdapter(renderer, &getAdapterSucceeded);
 
-    if (!renderer->adapter) {
-        wgpuInstanceRelease(renderer->instance);
+        if (!renderer->adapter) {
+            wgpuInstanceRelease(renderer->instance);
 
-        SDL_free(renderer);
-        return NULL;
-    }
+            SDL_free(renderer);
+            return NULL;
+        }
 
-    WEBGPU_INTERNAL_RequestDevice(renderer, &getDeviceSucceeded);
+        WEBGPU_INTERNAL_RequestDevice(renderer, &getDeviceSucceeded);
 
-    if (!renderer->device) {
-        wgpuAdapterRelease(renderer->adapter);
-        wgpuInstanceRelease(renderer->instance);
+        if (!renderer->device) {
+            wgpuAdapterRelease(renderer->adapter);
+            wgpuInstanceRelease(renderer->instance);
 
-        SDL_free(renderer);
-        return NULL;
+            SDL_free(renderer);
+            return NULL;
+        }
     }
 
     renderer->queue = wgpuDeviceGetQueue(renderer->device);
