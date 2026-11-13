@@ -2429,6 +2429,29 @@ extern SDL_DECLSPEC SDL_GPUDevice * SDLCALL SDL_CreateGPUDevice(
  * not support indirect command buffers, MSAA depth resolve, and stencil
  * resolve/feedback, but these are not exposed features in SDL_GPU.)
  *
+ * With the WebGPU backend:
+ *
+ * - `SDL_PROP_GPU_DEVICE_CREATE_WEBGPU_INSTANCE_POINTER`: a WGPUInstance that
+ *   SDL uses instead of creating its own. It must be the instance that
+ *   created the adapter and the device below.
+ * - `SDL_PROP_GPU_DEVICE_CREATE_WEBGPU_ADAPTER_POINTER`: the WGPUAdapter that
+ *   created the device below.
+ * - `SDL_PROP_GPU_DEVICE_CREATE_WEBGPU_DEVICE_POINTER`: a WGPUDevice that SDL
+ *   uses instead of requesting its own. SDL reads its features and does not
+ *   install device-lost or uncaptured-error callbacks on it.
+ *
+ * Set all three of these WebGPU objects, or none of them. SDL takes its own
+ * reference to each one. The caller keeps ownership and must keep the objects
+ * alive until SDL_DestroyGPUDevice returns.
+ *
+ * On Emscripten without Asyncify or JSPI, all three objects are required,
+ * because SDL cannot wait for an adapter or device request to finish. On such
+ * a build, SDL_WaitForGPUFences and SDL_WaitForGPUIdle never block. They
+ * return false and set an error unless the wait is already satisfied. Poll
+ * SDL_QueryGPUFence once per frame instead. A download transfer buffer is
+ * mapped when its command buffer completes, so SDL_MapGPUTransferBuffer
+ * succeeds once the submission's fence has signalled.
+ *
  * \param props the properties to use.
  * \returns a GPU context on success or NULL on failure; call SDL_GetError()
  *          for more information.
@@ -2465,6 +2488,9 @@ extern SDL_DECLSPEC SDL_GPUDevice * SDLCALL SDL_CreateGPUDeviceWithProperties(
 #define SDL_PROP_GPU_DEVICE_CREATE_VULKAN_REQUIRE_HARDWARE_ACCELERATION_BOOLEAN "SDL.gpu.device.create.vulkan.requirehardwareacceleration"
 #define SDL_PROP_GPU_DEVICE_CREATE_VULKAN_OPTIONS_POINTER                       "SDL.gpu.device.create.vulkan.options"
 #define SDL_PROP_GPU_DEVICE_CREATE_METAL_ALLOW_MACFAMILY1_BOOLEAN               "SDL.gpu.device.create.metal.allowmacfamily1"
+#define SDL_PROP_GPU_DEVICE_CREATE_WEBGPU_INSTANCE_POINTER                      "SDL.gpu.device.create.webgpu.instance"
+#define SDL_PROP_GPU_DEVICE_CREATE_WEBGPU_ADAPTER_POINTER                       "SDL.gpu.device.create.webgpu.adapter"
+#define SDL_PROP_GPU_DEVICE_CREATE_WEBGPU_DEVICE_POINTER                        "SDL.gpu.device.create.webgpu.device"
 
 #define SDL_PROP_GPU_DEVICE_CREATE_XR_ENABLE_BOOLEAN                            "SDL.gpu.device.create.xr.enable"
 #define SDL_PROP_GPU_DEVICE_CREATE_XR_INSTANCE_POINTER                          "SDL.gpu.device.create.xr.instance_out"
