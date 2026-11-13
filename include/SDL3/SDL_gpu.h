@@ -277,20 +277,24 @@
  * list. Generally speaking, if you're using a modern browser you can use
  * WebGPU.
  *
- * The backend requires these WebGPU features to run:
- *
- * - `BGRA8UnormStorage`
- * - `CoreFeaturesAndLimits`
- * - `Depth32FloatStencil8`
- * - `DepthClipControl`
- * - `Float32Filterable`
- * - `IndirectFirstInstance`
- * - `RG11B10UfloatRenderable`
+ * The backend requires only the `CoreFeaturesAndLimits` WebGPU feature, which
+ * every WebGPU device outside compatibility mode has.
  *
  * The backend also optionally supports some features. These features are not
  * required for the backend to run, but they are required for specific SDLGPU
  * functionality:
  *
+ * - `DepthClipControl` Required for depth clamping, which a pipeline asks for
+ *   when `enable_depth_clip` is false. Without it, depth is clipped instead.
+ * - `Float32Filterable` Required for sampling R32_FLOAT, R32G32_FLOAT and
+ *   R32G32B32A32_FLOAT textures. Without it, SDL_GPUTextureSupportsFormat
+ *   returns false for these formats with SDL_GPU_TEXTUREUSAGE_SAMPLER.
+ * - `Depth32FloatStencil8` Required for the D32_FLOAT_S8_UINT texture format.
+ * - `RG11B10UfloatRenderable` Required for rendering to R11G11B10_UFLOAT
+ *   textures.
+ * - `BGRA8UnormStorage` Required for storage usage of B8G8R8A8_UNORM textures.
+ * - `IndirectFirstInstance` Required for a non-zero `first_instance` in
+ *   indirect draws. Without it, WebGPU skips such a draw.
  * - `Float32Blendable` Required for blending Float32 textures. The backend
  *   will safely disable blending if this is unsupported.
  * - `TextureCompressionASTC`
